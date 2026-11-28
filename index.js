@@ -10,7 +10,7 @@
     // 输入栏提示文案（可自由修改）
     const INPUT_PLACEHOLDER = '搜索或输入你想说的话...';
 
-    // 留在最左侧的原生元素（菜单、魔法棒及其弹窗）
+    // 留在最左侧的核心元素（菜单、魔法棒及其弹窗）
     const LEFT_KEEP_IDS = new Set([
         'options_button',
         'extensionsMenuButton',
@@ -18,20 +18,25 @@
         'extensionsMenu'
     ]);
 
-    // 留在主容器内不动的原生结构
-    const CONTAINER_KEEP_IDS = new Set([
+    // 留在主容器/搜索框内不动的原生核心元素
+    const CORE_KEEP_IDS = new Set([
         'leftSendForm',
         'rightSendForm',
         'send_textarea',
+        'send_but',
+        'mes_stop',
+        'send_but_sheld',
+        'options_button',
+        'extensionsMenuButton',
         'options',
-        'extensionsMenu',
-        'send_but_sheld'
+        'extensionsMenu'
     ]);
 
     const originalPositions = new WeakMap();
     const movedNodesByMes = new WeakMap();
     let bottomMovedNodes = [];
     let bottomEnhanced = false;
+    let bottomInitScheduled = false;
     let originalPlaceholder = null;
     let themeCheckTimer = null;
 
@@ -42,8 +47,23 @@
         return val === '1';
     }
 
+    function isPopupOrNonButton(el) {
+        if (!el || el.nodeType !== 1) return true;
+        const tag = el.tagName;
+        if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'LINK') return true;
+        if (el.classList.contains('list-group') || el.classList.contains('options-content')) return true;
+        const role = el.getAttribute('role') || '';
+        if (role === 'menu' || role === 'dialog') return true;
+        const idAndClass = `${el.id || ''} ${el.className || ''}`.toLowerCase();
+        // 避免误移弹出面板/抽屉层
+        if (/(popup|modal|dropdown|drawer|panel|overlay)/.test(idAndClass) && !/(btn|button|icon)/.test(idAndClass)) {
+            return true;
+        }
+        return false;
+    }
+
     function moveNode(el, targetParent, movedList) {
-        if (!el || !targetParent || el === targetParent) return;
+        if (!el || !targetParent || el === targetParent || el.parentNode === targetParent) return;
         if (!originalPositions.has(el)) {
             originalPositions.set(el, {
                 parent: el.parentNode,
@@ -80,9 +100,11 @@
         const container = document.getElementById('nonQRFormItems');
         const leftForm = document.getElementById('leftSendForm');
         const rightForm = document.getElementById('rightSendForm');
+        const sendSheld = document.getElementById('send_but_sheld');
+        const searchBox = container ? container.querySelector('.custom-search-box') : null;
         if (!container || !leftForm || !rightForm) return;
 
-        // 1. 确保菜单和魔法棒在最左侧
+        // 1. 确保菜单和魔法棒固定在最左侧
         const optionsBtn = document.getElementById('options_button');
         const extMenuBtn = document.getElementById('extensionsMenuButton');
         if (optionsBtn && optionsBtn.parentNode !== leftForm) {
@@ -92,20 +114,22 @@
             moveNode(extMenuBtn, leftForm, bottomMovedNodes);
         }
 
-        // 2. 把第三方扩展插进 leftSendForm 的按钮统一移到右侧
-        Array.from(leftForm.children).forEach((child) => {
-            if (LEFT_KEEP_IDS.has(child.id)) return;
-            if (child.classList.contains('list-group') || child.classList.contains('options-content')) return;
-            moveNode(child, rightForm, bottomMovedNodes);
-        });
+        // 2. 收集各处插入的第三方扩展按钮（含 QR 助手），统一放到输入框右侧
+        const collectToRight = (parentEl) => {
+            if (!parentEl) return;
+            Array.from(parentEl.children).forEach((child) => {
+                if (CORE_KEEP_IDS.has(child.id)) return;
+                if (LEFT_KEEP_IDS.has(child.id)) return;
+                if (child.classList.contains('custom-search-box')) return;
+                if (isPopupOrNonButton(child)) return;
+                moveNode(child, rightForm, bottomMovedNodes);
+            });
+        };
 
-        // 3. 把第三方扩展（如 QR 助手）直接插在 nonQRFormItems 里的按钮也统一移到右侧
-        Array.from(container.children).forEach((child) => {
-            if (CONTAINER_KEEP_IDS.has(child.id)) return;
-            if (child.classList.contains('custom-search-box')) return;
-            if (child.classList.contains('list-group') || child.classList.contains('options-content')) return;
-            moveNode(child, rightForm, bottomMovedNodes);
-        });
+        collectToRight(leftForm);
+        collectToRight(container);
+        collectToRight(sendSheld);
+        collectToRight(searchBox);
     }
 
     function enhanceBottomBar() {
@@ -137,9 +161,28 @@
             } else {
                 container.appendChild(searchBox);
             }
+
+            // 监听搜索框，防止晚加载的扩展紧贴 #send_but 插进搜索框内部
+            const searchObserver = new MutationObserver(() => {
+                if (isThemeActive()) organizeBottomButtons();
+            });
+            searchObserver.observe(searchBox, { childList: true });
         }
 
         organizeBottomButtons();
+    }
+
+    function scheduleBottomEnhance(delay = 1000) {
+        if (bottomEnhanced || bottomInitScheduled) return;
+        bottomInitScheduled = true;
+        setTimeout(() => {
+            bottomInitScheduled = false;
+            if (isThemeActive()) {
+                enhanceBottomBar();
+                setTimeout(() => { if (isThemeActive()) organizeBottomButtons(); }, 1500);
+                setTimeout(() => { if (isThemeActive()) organizeBottomButtons(); }, 3500);
+            }
+        }, delay);
     }
 
     function restoreBottomBar() {
@@ -244,12 +287,17 @@
         delete mes.dataset.customUiApplied;
     }
 
-    function syncThemeState() {
+    function syncThemeState(immediateBottom = false) {
         const active = isThemeActive();
         updateInputPlaceholder(active);
         const messages = document.querySelectorAll('#chat .mes');
         if (active) {
-            enhanceBottomBar();
+            if (immediateBottom || bottomEnhanced) {
+                enhanceBottomBar();
+            } else {
+                // 初次打开延迟 1 秒再重组底栏，让 QR 助手先正常初始化
+                scheduleBottomEnhance(1000);
+            }
             messages.forEach(enhanceMessage);
         } else {
             restoreBottomBar();
@@ -259,7 +307,7 @@
 
     function scheduleSync() {
         clearTimeout(themeCheckTimer);
-        themeCheckTimer = setTimeout(syncThemeState, 120);
+        themeCheckTimer = setTimeout(() => syncThemeState(true), 120);
     }
 
     function initObserver() {
@@ -269,14 +317,11 @@
             return;
         }
 
-        syncThemeState();
-        // 延迟兜底两次，捕获晚加载的第三方扩展按钮（如 QR 助手）
-        setTimeout(() => { if (isThemeActive()) enhanceBottomBar(); }, 1500);
-        setTimeout(() => { if (isThemeActive()) enhanceBottomBar(); }, 3500);
+        syncThemeState(false);
 
         const chatObserver = new MutationObserver((mutations) => {
             if (!isThemeActive()) return;
-            enhanceBottomBar();
+            if (bottomEnhanced) organizeBottomButtons();
             updateInputPlaceholder(true);
             for (const m of mutations) {
                 m.addedNodes.forEach((node) => {
@@ -292,14 +337,14 @@
         });
         chatObserver.observe(chatEl, { childList: true, subtree: true });
 
-        // 同时监听左侧栏和输入主行，新出现的扩展按钮立刻归到右侧
+        // 监听底栏各容器，随时把新出现的 QR 助手按钮归集到输入框右侧
         const bottomObserver = new MutationObserver(() => {
-            if (isThemeActive()) organizeBottomButtons();
+            if (isThemeActive() && bottomEnhanced) organizeBottomButtons();
         });
-        const leftForm = document.getElementById('leftSendForm');
-        const nonQR = document.getElementById('nonQRFormItems');
-        if (leftForm) bottomObserver.observe(leftForm, { childList: true });
-        if (nonQR) bottomObserver.observe(nonQR, { childList: true });
+        ['leftSendForm', 'nonQRFormItems', 'send_but_sheld'].forEach((id) => {
+            const el = document.getElementById(id);
+            if (el) bottomObserver.observe(el, { childList: true });
+        });
 
         const headObserver = new MutationObserver(scheduleSync);
         headObserver.observe(document.head, {
